@@ -1,0 +1,9 @@
+{
+  "appId": "com.gayathraniranjan.cryptoanalyzer",
+  "appName": "Crypto Analyzer",
+  "webDir": "dist",
+  "backgroundColor": "#0b0b0b",
+  "plugins": {
+    "SystemBars": { "style": "DARK" }
+  }
+}

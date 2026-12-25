@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="si">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0b0b" />
+    <title>Crypto Analyzer</title>
+    <link rel="icon" href="./icon.svg" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <h1>Crypto Analyzer</h1>
+      <button id="lang" class="ghost"></button>
+    </header>
+
+    <main id="view-analysis">
+      <section class="coin">
+        <button id="pick" class="pick"><span id="coin-name"></span><small>/USDT</small> <i aria-hidden="true">▾</i></button>
+        <div class="quote">
+          <strong id="price">–</strong>
+          <span id="change"></span>
+          <span id="status" class="status"></span>
+        </div>
+      </section>
+      <div id="intervals" class="chips" role="group"></div>
+      <div id="error" class="error" hidden>
+        <p id="error-text"></p>
+        <button id="retry" class="ghost"></button>
+      </div>
+      <section id="signal" class="card" aria-live="polite"></section>
+      <section class="card chart-card">
+        <div id="overlays" class="chips small" role="group"></div>
+        <div id="legend" class="legend"></div>
+        <div id="chart"></div>
+      </section>
+      <section id="details"></section>
+      <p class="disclaimer" data-t="disclaimer"></p>
+    </main>
+
+    <main id="view-scanner" hidden>
+      <div class="row">
+        <div id="scan-intervals" class="chips" role="group"></div>
+        <button id="scan-run" class="primary"></button>
+      </div>
+      <div id="scan-filters" class="chips small" role="group"></div>
+      <p id="scan-status" class="muted" aria-live="polite"></p>
+      <ul id="scan-list" class="list"></ul>
+      <p class="disclaimer" data-t="disclaimer"></p>
+    </main>
+
+    <nav class="tabs">
+      <button id="tab-analysis"><b aria-hidden="true">◫</b><span data-t="tabAnalysis"></span></button>
+      <button id="tab-scanner"><b aria-hidden="true">⌕</b><span data-t="tabScanner"></span></button>
+    </nav>
+
+    <dialog id="picker">
+      <div class="row">
+        <input id="search" type="search" autocomplete="off" autocapitalize="characters" spellcheck="false" />
+        <button id="picker-close" class="ghost"></button>
+      </div>
+      <ul id="picker-list" class="list"></ul>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

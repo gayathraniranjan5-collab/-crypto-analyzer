@@ -1,0 +1,452 @@
+import { App } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+import { baseOf, fetchCandles, fetchTickers, streamCandles } from './api';
+import { PriceChart } from './chart';
+import type { Overlay } from './chart';
+import { formatPrice, formatSigned, percentChange, priceDecimals } from './format';
+import { lang, setLang, t } from './i18n';
+import type { Key } from './i18n';
+import { scan } from './scanner';
+import type { ScanResult } from './scanner';
+import { analyze, computeIndicators } from './signals';
+import type { Analysis, Verdict } from './signals';
+import { INTERVALS } from './types';
+import type { Candle, Interval, Ticker } from './types';
+
+const HISTORY = 1000;
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function h(tag: string, className = '', ...children: (Node | string)[]): HTMLElement {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  el.append(...children);
+  return el;
+}
+
+const saved = JSON.parse(localStorage.getItem('settings') ?? '{}');
+const state = {
+  symbol: (saved.symbol ?? 'BTCUSDT') as string,
+  interval: (INTERVALS.includes(saved.interval) ? saved.interval : '1h') as Interval,
+  overlays: new Set<Overlay>(saved.overlays ?? ['ema', 'sr']),
+  view: 'analysis' as 'analysis' | 'scanner',
+  candles: [] as Candle[],
+  analysis: null as Analysis | null,
+  loading: true,
+  failed: false,
+  live: false,
+  ticker: null as Ticker | null,
+};
+setLang(saved.lang === 'en' ? 'en' : 'si');
+
+function save() {
+  localStorage.setItem('settings', JSON.stringify({
+    symbol: state.symbol, interval: state.interval, overlays: [...state.overlays], lang: lang(),
+  }));
+}
+
+const chart = new PriceChart($('chart'), $('legend'), state.overlays);
+
+// ---------- Shared pieces ----------
+
+const tone = (v: Verdict) => (v === 'neutral' ? 'flat' : v === 'buy' || v === 'strongBuy' ? 'up' : 'down');
+const ARROWS = { up: '▲', down: '▼', flat: '■' };
+
+function badge(verdict: Verdict) {
+  const k = tone(verdict);
+  return h('span', `badge ${k}`, `${ARROWS[k]} ${t(verdict)}`);
+}
+
+function chips<T extends string>(
+  box: HTMLElement, options: readonly T[], isOn: (o: T) => boolean, label: (o: T) => string, pick: (o: T) => void,
+) {
+  box.replaceChildren(...options.map((o) => {
+    const b = h('button', '', label(o));
+    b.setAttribute('aria-pressed', String(isOn(o)));
+    b.onclick = () => pick(o);
+    return b;
+  }));
+}
+
+// ---------- Analysis ----------
+
+let stopStream = () => {};
+/** Raised on every load, so late answers for a previous coin are ignored. */
+let loadId = 0;
+
+async function load(resetView = true) {
+  const id = ++loadId;
+  const { symbol, interval } = state;
+  stopStream();
+  state.failed = false;
+  state.live = false;
+  if (resetView) {
+    state.loading = true;
+    state.candles = [];
+    state.analysis = null;
+    state.ticker = null;
+  }
+  renderAnalysis();
+  try {
+    const candles = await fetchCandles(symbol, interval, HISTORY);
+    if (id !== loadId) return;
+    state.candles = candles;
+    state.loading = false;
+    refresh(resetView);
+    renderAnalysis();
+    void loadTicker();
+    startStream(id);
+  } catch {
+    if (id !== loadId) return;
+    state.loading = false;
+    state.failed = true;
+    renderAnalysis();
+  }
+}
+
+function startStream(id: number) {
+  stopStream = streamCandles(state.symbol, state.interval, {
+    onCandle: (c) => id === loadId && onCandle(c),
+    onReconnect: () => id === loadId && void load(false),
+    onStatus: (live) => {
+      if (id !== loadId) return;
+      state.live = live;
+      renderQuote();
+    },
+  });
+}
+
+function onCandle(c: Candle) {
+  const last = state.candles.at(-1);
+  if (!last || c.time < last.time) return;
+  const isNew = c.time > last.time;
+  if (isNew) {
+    last.closed = true;
+    state.candles.push(c);
+  } else {
+    state.candles[state.candles.length - 1] = c;
+  }
+  if (isNew || c.closed) {
+    refresh(false);
+    renderAnalysis();
+  } else {
+    chart.updateLast(state.candles, computeIndicators(state.candles));
+    renderQuote();
+  }
+}
+
+function refresh(resetView: boolean) {
+  state.analysis = analyze(state.candles);
+  chart.setData(state.candles, computeIndicators(state.candles), state.interval, resetView);
+  chart.setLevels(state.analysis?.levels ?? { support: [], resistance: [] });
+}
+
+let tickers: Ticker[] = [];
+
+async function loadTicker() {
+  const { symbol } = state;
+  try {
+    tickers = await fetchTickers();
+  } catch {
+    return; // The 24h change is optional; the chart works without it.
+  }
+  if (symbol !== state.symbol) return;
+  state.ticker = tickers.find((x) => x.symbol === symbol) ?? null;
+  renderQuote();
+}
+
+function renderQuote() {
+  const price = state.candles.at(-1)?.close;
+  $('coin-name').textContent = baseOf(state.symbol);
+  $('price').textContent = price === undefined ? '–' : `$${formatPrice(price)}`;
+  const change = $('change');
+  if (state.ticker && price !== undefined) {
+    const pct = percentChange(state.ticker.open, price);
+    change.textContent = `${formatSigned(pct, 2, '%')} (24h)`;
+    change.className = pct >= 0 ? 'gain' : 'loss';
+  } else {
+    change.textContent = '';
+  }
+  const status = $('status');
+  status.textContent = state.loading || state.failed ? '' : state.live ? `● ${t('live')}` : `○ ${t('offline')}`;
+}
+
+function card(title: string, ...children: (Node | string)[]) {
+  return h('section', 'card', h('h2', '', title), ...children);
+}
+
+function definition(rows: [string, string][]) {
+  const dl = h('dl');
+  rows.forEach(([k, v]) => dl.append(h('div', '', h('dt', '', k), h('dd', '', v))));
+  return dl;
+}
+
+function renderAnalysis() {
+  renderQuote();
+  $('error').hidden = !state.failed;
+  $('error-text').textContent = t('loadError');
+  $('retry').textContent = t('retry');
+
+  const box = $('signal');
+  const details = $('details');
+  const a = state.analysis;
+  box.hidden = state.failed && !a;
+  document.querySelector<HTMLElement>('.chart-card')!.hidden = state.candles.length === 0;
+
+  if (!a) {
+    box.replaceChildren(h('p', 'muted', state.loading ? t('loading') : t('tooNew')));
+    details.replaceChildren();
+    return;
+  }
+
+  const meter = h('div', 'meter', h('i'));
+  meter.setAttribute('role', 'img');
+  meter.setAttribute('aria-label', `${t('score')} ${a.score}`);
+  (meter.firstChild as HTMLElement).style.left = `${(a.score + 100) / 2}%`;
+  box.replaceChildren(
+    h('div', 'row', badge(a.verdict), h('span', 'score', `${t('score')} `, h('b', '', formatSigned(a.score, 0) || '0'))),
+    meter,
+    h('div', 'row muted ends', h('span', '', `−100 ${t('bearish')}`), h('span', '', `${t('bullish')} +100`)),
+    h('p', 'muted', a.verdict === 'neutral' ? `${t('neutralHint')} ` : '', t('closedOnly', { tf: state.interval })),
+  );
+
+  const decimals = priceDecimals(state.candles.at(-1)!.close);
+  const p = (v: number) => `$${formatPrice(v, decimals)}`;
+  const cards: HTMLElement[] = [];
+
+  if (a.plan) {
+    const { plan } = a;
+    const away = (v: number) => `${p(v)}  (${formatSigned(percentChange(plan.entry, v), 1, '%')})`;
+    cards.push(card(
+      `${t('plan')}: ${t(plan.side)}`,
+      definition([
+        [t('entry'), p(plan.entry)],
+        [t('stop'), away(plan.stop)],
+        [t('tp1'), away(plan.tp1)],
+        [t('tp2'), away(plan.tp2)],
+      ]),
+    ));
+  }
+
+  const reasons = h('ul', 'reasons');
+  for (const r of a.reasons) {
+    const v = r.value?.toFixed(r.key.startsWith('rsi') ? 0 : 1) ?? '';
+    reasons.append(h('li', '', h('span', '', t(r.key, { v })), h('b', r.points > 0 ? 'gain' : 'loss', formatSigned(r.points, 0))));
+  }
+  cards.push(card(t('why'), reasons));
+
+  const levels: [string, string][] = [
+    ...[...a.levels.resistance].reverse().map((v): [string, string] => [t('resistance'), p(v)]),
+    ...a.levels.support.map((v): [string, string] => [t('support'), p(v)]),
+  ];
+  cards.push(card(t('levels'), levels.length ? definition(levels) : h('p', 'muted', t('noLevels'))));
+
+  const { trades, wins, avgR } = a.history;
+  cards.push(card(
+    t('history'),
+    ...(trades
+      ? [h('p', '', t('historyText', { wins, trades, avg: formatSigned(avgR, 2) || '0' })), h('p', 'muted', t('historyNote'))]
+      : [h('p', 'muted', t('historyNone'))]),
+  ));
+  details.replaceChildren(...cards);
+}
+
+function selectCoin(symbol: string, interval = state.interval) {
+  state.symbol = symbol;
+  state.interval = interval;
+  save();
+  renderControls();
+  show('analysis');
+  window.scrollTo(0, 0);
+  void load();
+}
+
+// ---------- Coin picker ----------
+
+const picker = $<HTMLDialogElement>('picker');
+const search = $<HTMLInputElement>('search');
+
+function coinRow(x: Ticker, extra: Node | null, pick: () => void) {
+  const pct = percentChange(x.open, x.last);
+  const b = h('button', '',
+    h('span', 'name', baseOf(x.symbol), h('small', '', '/USDT')),
+    h('span', 'nums', h('span', '', `$${formatPrice(x.last)}`), h('small', pct >= 0 ? 'gain' : 'loss', formatSigned(pct, 2, '%'))),
+  );
+  if (extra) b.append(extra);
+  b.onclick = pick;
+  return h('li', '', b);
+}
+
+function renderPicker(message?: string) {
+  const q = search.value.trim().toUpperCase();
+  const found = tickers.filter((x) => baseOf(x.symbol).includes(q));
+  // An exact match goes first, however little it trades.
+  found.sort((a, b) => Number(baseOf(b.symbol) === q) - Number(baseOf(a.symbol) === q));
+  const rows = found.slice(0, 60).map((x) => coinRow(x, null, () => {
+    picker.close();
+    selectCoin(x.symbol);
+  }));
+  $('picker-list').replaceChildren(...(rows.length ? rows : [h('li', 'muted', message ?? t('noMatch'))]));
+}
+
+async function openPicker() {
+  search.value = '';
+  search.placeholder = t('searchCoin');
+  $('picker-close').textContent = t('close');
+  picker.showModal();
+  if (tickers.length) {
+    renderPicker();
+    return;
+  }
+  renderPicker(t('loading'));
+  try {
+    tickers = await fetchTickers();
+    renderPicker();
+  } catch {
+    renderPicker(t('loadError'));
+  }
+}
+
+// ---------- Scanner ----------
+
+type Filter = 'all' | 'buys' | 'sells';
+const scanner = {
+  interval: '4h' as Interval,
+  filter: 'all' as Filter,
+  result: null as ScanResult | null,
+  progress: null as [number, number] | null,
+  failed: false,
+  at: 0,
+  id: 0,
+};
+
+async function runScan() {
+  const id = ++scanner.id;
+  Object.assign(scanner, { result: null, failed: false, progress: [0, 0] });
+  renderScanner();
+  try {
+    const result = await scan(scanner.interval, (done, total) => {
+      if (id !== scanner.id) return false;
+      scanner.progress = [done, total];
+      renderScanStatus();
+      return true;
+    });
+    if (id !== scanner.id || !result) return;
+    scanner.result = result;
+    scanner.at = Date.now();
+  } catch {
+    if (id !== scanner.id) return;
+    scanner.failed = true;
+  }
+  scanner.progress = null;
+  renderScanner();
+}
+
+function renderScanStatus() {
+  const { result, progress, failed } = scanner;
+  let text = '';
+  if (failed) text = t('loadError');
+  else if (progress) text = progress[1] ? t('scanning', { n: progress[0], total: progress[1] }) : t('loading');
+  else if (result) {
+    const time = new Date(scanner.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    text = t('scanDone', { n: result.rows.length, time });
+    if (result.failed) text += ` · ${t('scanFailed', { n: result.failed })}`;
+  }
+  $('scan-status').textContent = text;
+}
+
+function renderScanner() {
+  chips($('scan-intervals'), INTERVALS, (i) => i === scanner.interval, (i) => i, (i) => {
+    scanner.interval = i;
+    void runScan();
+  });
+  chips($('scan-filters'), ['all', 'buys', 'sells'] as const, (f) => f === scanner.filter, (f) => t(f), (f) => {
+    scanner.filter = f;
+    renderScanner();
+  });
+  const run = $<HTMLButtonElement>('scan-run');
+  run.textContent = t('scan');
+  run.disabled = scanner.progress !== null;
+  renderScanStatus();
+
+  const rows = (scanner.result?.rows ?? []).filter((r) => {
+    if (scanner.filter === 'all') return true;
+    return tone(r.verdict) === (scanner.filter === 'buys' ? 'up' : 'down');
+  });
+  const items = rows.map((r) => coinRow(
+    r.ticker,
+    h('span', 'verdict', badge(r.verdict), h('small', '', `${t('score')} ${formatSigned(r.score, 0) || '0'}`)),
+    () => selectCoin(r.ticker.symbol, scanner.interval),
+  ));
+  if (scanner.result && !items.length) items.push(h('li', 'muted', t('noResults')));
+  $('scan-list').replaceChildren(...items);
+}
+
+// ---------- Shell ----------
+
+function show(view: typeof state.view) {
+  state.view = view;
+  for (const v of ['analysis', 'scanner'] as const) {
+    $(`view-${v}`).hidden = v !== view;
+    if (v === view) $(`tab-${v}`).setAttribute('aria-current', 'page');
+    else $(`tab-${v}`).removeAttribute('aria-current');
+  }
+  if (view === 'scanner' && !scanner.result && !scanner.progress) void runScan();
+}
+
+function renderControls() {
+  chips($('intervals'), INTERVALS, (i) => i === state.interval, (i) => i, (i) => {
+    state.interval = i;
+    save();
+    renderControls();
+    void load();
+  });
+  const names: Record<Overlay, string> = { ema: 'EMA', bands: t('bands'), sr: t('sr') };
+  chips($('overlays'), ['ema', 'bands', 'sr'] as const, (o) => state.overlays.has(o), (o) => names[o], (o) => {
+    chart.toggle(o); // Updates state.overlays, which the chart shares.
+    save();
+    renderControls();
+  });
+}
+
+function renderText() {
+  document.documentElement.lang = lang();
+  $('lang').textContent = t('switchLang');
+  document.querySelectorAll<HTMLElement>('[data-t]').forEach((el) => {
+    el.textContent = t(el.dataset.t as Key);
+  });
+  renderControls();
+  renderAnalysis();
+  renderScanner();
+}
+
+$('lang').onclick = () => {
+  setLang(lang() === 'si' ? 'en' : 'si');
+  save();
+  renderText();
+};
+$('pick').onclick = () => void openPicker();
+$('picker-close').onclick = () => picker.close();
+search.oninput = () => renderPicker();
+$('retry').onclick = () => void load();
+$('scan-run').onclick = () => void runScan();
+$('tab-analysis').onclick = () => show('analysis');
+$('tab-scanner').onclick = () => show('scanner');
+
+// Save data and battery in the background, and catch up on return.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopStream();
+  else void load(state.candles.length === 0);
+});
+
+if (Capacitor.isNativePlatform()) {
+  void App.addListener('backButton', () => {
+    if (picker.open) picker.close();
+    else if (state.view === 'scanner') show('analysis');
+    else void App.minimizeApp();
+  });
+}
+
+renderText();
+show('analysis');
+void load();
