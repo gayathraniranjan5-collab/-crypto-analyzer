@@ -1,16 +1,10 @@
-import { CapacitorHttp } from '@capacitor/core';
-import { baseOf } from './api';
+import { coinOf } from './exchange';
+import type { Exchange } from './exchange';
+import { getJson } from './http';
 import type { Finding, MethodId, MethodResult } from './methods';
 
 // Methods 8-10 need data that candles do not contain. Each source is optional:
 // when one fails or does not cover a coin, its method is left out of the score.
-
-async function getJson<T>(url: string): Promise<T> {
-  // Native requests on Android are not subject to the web view's CORS checks.
-  const res = await CapacitorHttp.get({ url, connectTimeout: 10_000, readTimeout: 10_000 });
-  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-  return (typeof res.data === 'string' ? JSON.parse(res.data) : res.data) as T;
-}
 
 function result(id: MethodId, findings: Finding[]): MethodResult {
   const sum = findings.reduce((s, f) => s + f.points, 0);
@@ -21,6 +15,7 @@ const unavailable = (id: MethodId, key: string): MethodResult =>
   ({ id, score: null, findings: [{ key, points: 0 }], levels: [] });
 
 export interface DerivativesData {
+  /** Rate per 8 hours, as a fraction. */
   funding: number;
   mark: number;
   index: number;
@@ -38,7 +33,7 @@ export function scoreDerivatives(d: DerivativesData): MethodResult {
   else if (d.oiChange <= -2) f.push({ key: up ? 'oiDownPriceUp' : 'oiDownPriceDown', points: up ? -10 : 10, v: oi });
   else f.push({ key: 'oiFlat', points: 0, v: oi });
 
-  // Funding is per 8 hours; 0.01% is the exchange's normal rate.
+  // 0.01% per 8 hours is the exchange's normal rate.
   const funding = (d.funding * 100).toFixed(4);
   if (d.funding >= 0.0005) f.push({ key: 'fundingHigh', points: -30, v: funding });
   else if (d.funding <= -0.0001) f.push({ key: 'fundingLow', points: 25, v: funding });
@@ -54,37 +49,13 @@ export function scoreDerivatives(d: DerivativesData): MethodResult {
   return result('derivatives', f);
 }
 
-async function derivatives(symbol: string, priceChange: number): Promise<MethodResult> {
-  const host = 'https://fapi.binance.com';
-  const load = async (s: string) => {
-    const premium = await getJson<{ markPrice: string; indexPrice: string; lastFundingRate: string }>(
-      `${host}/fapi/v1/premiumIndex?symbol=${s}`,
-    );
-    const [oi, ls] = await Promise.all([
-      getJson<{ sumOpenInterest: string; timestamp: number }[]>(`${host}/futures/data/openInterestHist?symbol=${s}&period=1h&limit=25`),
-      getJson<{ longShortRatio: string; timestamp: number }[]>(`${host}/futures/data/globalLongShortAccountRatio?symbol=${s}&period=1h&limit=1`),
-    ]);
-    oi.sort((a, b) => a.timestamp - b.timestamp);
-    const data: DerivativesData = {
-      funding: +premium.lastFundingRate,
-      mark: +premium.markPrice,
-      index: +premium.indexPrice,
-      oiChange: (+oi.at(-1)!.sumOpenInterest / +oi[0].sumOpenInterest - 1) * 100,
-      longShort: +ls[0].longShortRatio,
-      priceChange,
-    };
-    if (!Object.values(data).every(Number.isFinite)) throw new Error('Incomplete futures data');
-    return data;
-  };
+async function derivatives(exchange: Exchange, symbol: string, priceChange: number): Promise<MethodResult> {
   try {
-    return scoreDerivatives(await load(symbol));
+    const data = { ...(await exchange.fetchDerivatives(symbol)), priceChange };
+    if (!Object.values(data).every(Number.isFinite)) throw new Error('Incomplete futures data');
+    return scoreDerivatives(data);
   } catch {
-    try {
-      // Very cheap coins trade in lots of 1000 on the futures market (1000PEPEUSDT).
-      return scoreDerivatives(await load(`1000${symbol}`));
-    } catch {
-      return unavailable('derivatives', 'noDerivatives');
-    }
+    return unavailable('derivatives', 'noDerivatives');
   }
 }
 
@@ -130,7 +101,7 @@ export function scoreOnChain(days: ChainDay[]): MethodResult {
 }
 
 async function onChain(symbol: string): Promise<MethodResult> {
-  const asset = baseOf(symbol).toLowerCase();
+  const asset = coinOf(symbol).toLowerCase();
   // Exchange flows are free only for Bitcoin and Ether.
   const flows = asset === 'btc' || asset === 'eth' ? ',FlowInExNtv,FlowOutExNtv' : '';
   try {
@@ -165,5 +136,5 @@ async function sentiment(): Promise<MethodResult> {
 }
 
 /** Methods 8-10. Never rejects. */
-export const externalMethods = (symbol: string, priceChange24h: number): Promise<MethodResult[]> =>
-  Promise.all([derivatives(symbol, priceChange24h), onChain(symbol), sentiment()]);
+export const externalMethods = (exchange: Exchange, symbol: string, priceChange24h: number): Promise<MethodResult[]> =>
+  Promise.all([derivatives(exchange, symbol, priceChange24h), onChain(symbol), sentiment()]);

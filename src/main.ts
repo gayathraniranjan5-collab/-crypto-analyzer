@@ -1,8 +1,10 @@
 import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
-import { baseOf, fetchCandles, fetchTickers, streamCandles } from './api';
+import { binance } from './binance';
+import { bybit } from './bybit';
 import { PriceChart } from './chart';
 import type { Overlay } from './chart';
+import { baseOf, matchSymbol } from './exchange';
 import { formatPrice, formatSigned, percentChange, priceDecimals } from './format';
 import { lang, methodLabel, setLang, t } from './i18n';
 import type { Key } from './i18n';
@@ -17,6 +19,8 @@ import { INTERVALS } from './types';
 import type { Candle, Interval, Ticker } from './types';
 
 const HISTORY = 1000;
+const EXCHANGES = { bybit, binance };
+type ExchangeId = keyof typeof EXCHANGES;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -29,6 +33,7 @@ function h(tag: string, className = '', ...children: (Node | string)[]): HTMLEle
 
 const saved = JSON.parse(localStorage.getItem('settings') ?? '{}');
 const state = {
+  exchange: (saved.exchange === 'binance' ? 'binance' : 'bybit') as ExchangeId,
   symbol: (saved.symbol ?? 'BTCUSDT') as string,
   interval: (INTERVALS.includes(saved.interval) ? saved.interval : '4h') as Interval,
   overlays: new Set<Overlay>(saved.chartLines ?? ['plan']),
@@ -49,9 +54,11 @@ setLang(saved.lang === 'en' ? 'en' : 'si');
 
 function save() {
   localStorage.setItem('settings', JSON.stringify({
-    symbol: state.symbol, interval: state.interval, chartLines: [...state.overlays], lang: lang(),
+    exchange: state.exchange, symbol: state.symbol, interval: state.interval, chartLines: [...state.overlays], lang: lang(),
   }));
 }
+
+const exchange = () => EXCHANGES[state.exchange];
 
 const chart = new PriceChart($('chart'), $('legend'), state.overlays);
 
@@ -97,7 +104,7 @@ async function load(resetView = true) {
   }
   renderAnalysis();
   try {
-    const candles = await fetchCandles(symbol, interval, HISTORY);
+    const candles = await exchange().fetchCandles(symbol, interval, HISTORY);
     if (id !== loadId) return;
     state.candles = candles;
     state.loading = false;
@@ -108,6 +115,16 @@ async function load(resetView = true) {
     startStream(id);
   } catch {
     if (id !== loadId) return;
+    // The coin may simply not be listed on this exchange under that name.
+    await updateTickers().catch(() => {});
+    if (id !== loadId) return;
+    const match = tickers.length ? matchSymbol(symbol, tickers) : symbol;
+    if (match !== symbol) {
+      state.symbol = match;
+      save();
+      void load();
+      return;
+    }
     state.loading = false;
     state.failed = true;
     renderAnalysis();
@@ -115,7 +132,7 @@ async function load(resetView = true) {
 }
 
 function startStream(id: number) {
-  stopStream = streamCandles(state.symbol, state.interval, {
+  stopStream = exchange().streamCandles(state.symbol, state.interval, {
     onCandle: (c) => id === loadId && onCandle(c),
     onReconnect: () => id === loadId && void load(false),
     onStatus: (live) => {
@@ -164,7 +181,7 @@ async function loadExternal(id: number) {
   const { candles } = state;
   const last = candles.at(-1)!;
   const dayAgo = candles.filter((c) => c.time <= last.time - 86_400_000).at(-1) ?? candles[0];
-  const external = await externalMethods(state.symbol, percentChange(dayAgo.close, last.close));
+  const external = await externalMethods(exchange(), state.symbol, percentChange(dayAgo.close, last.close));
   if (id !== loadId) return;
   state.external = external;
   updateAnalysis();
@@ -173,10 +190,17 @@ async function loadExternal(id: number) {
 
 let tickers: Ticker[] = [];
 
+async function updateTickers() {
+  const from = exchange();
+  const list = await from.fetchTickers();
+  if (from !== exchange()) throw new Error('Exchange changed');
+  tickers = list;
+}
+
 async function loadTicker() {
   const { symbol } = state;
   try {
-    tickers = await fetchTickers();
+    await updateTickers();
   } catch {
     return; // The 24h change is optional; the chart works without it.
   }
@@ -356,7 +380,7 @@ async function openPicker() {
   }
   renderPicker(t('loading'));
   try {
-    tickers = await fetchTickers();
+    await updateTickers();
     renderPicker();
   } catch {
     renderPicker(t('loadError'));
@@ -381,7 +405,7 @@ async function runScan() {
   Object.assign(scanner, { result: null, failed: false, progress: [0, 0] });
   renderScanner();
   try {
-    const result = await scan(scanner.interval, (done, total) => {
+    const result = await scan(exchange(), scanner.interval, (done, total) => {
       if (id !== scanner.id) return false;
       scanner.progress = [done, total];
       renderScanStatus();
@@ -468,6 +492,7 @@ function renderControls() {
 function renderText() {
   document.documentElement.lang = lang();
   $('lang').textContent = t('switchLang');
+  $('exchange').setAttribute('aria-label', t('exchange'));
   document.querySelectorAll<HTMLElement>('[data-t]').forEach((el) => {
     el.textContent = t(el.dataset.t as Key);
   });
@@ -480,6 +505,20 @@ $('lang').onclick = () => {
   setLang(lang() === 'si' ? 'en' : 'si');
   save();
   renderText();
+};
+const exchangeSelect = $<HTMLSelectElement>('exchange');
+exchangeSelect.append(...Object.entries(EXCHANGES).map(([id, x]) => new Option(x.name, id)));
+exchangeSelect.value = state.exchange;
+exchangeSelect.onchange = () => {
+  state.exchange = exchangeSelect.value as ExchangeId;
+  tickers = [];
+  save();
+  // Drop scan results that belong to the other exchange.
+  scanner.id++;
+  Object.assign(scanner, { result: null, progress: null, failed: false });
+  renderScanner();
+  if (state.view === 'scanner') void runScan();
+  void load();
 };
 $('pick').onclick = () => void openPicker();
 $('picker-close').onclick = () => picker.close();

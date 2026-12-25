@@ -1,6 +1,6 @@
 # Crypto Analyzer
 
-Android app එකක්: Binance spot market එකේ coins (USDT pairs) විශ්ලේෂණය කරනවා. සිංහල සහ English.
+Android app එකක්: Bybit USDT perpetual (හෝ Binance spot) coins විශ්ලේෂණය කරනවා. සිංහල සහ English.
 
 - **විශ්ලේෂණය**: සජීවී candlestick chart, EMA 20/50/200, Bollinger Bands, RSI, MACD, support/resistance
 - **Methods 10**: Classical TA, Wyckoff, Volume Profile, Elliott Wave, Harmonic, Mean Reversion, Quantitative, Derivatives, On-Chain, Sentiment. ඒවා එකතු කරලා −100 සිට +100 දක්වා ලකුණක්, entry / stop-loss / targets, සහ methods 1–7 අතීත candles වල ක්‍රියා කළ හැටි
@@ -25,9 +25,9 @@ The UI is a TypeScript web app (`src/`) wrapped with [Capacitor](https://capacit
 | --- | --- |
 | `src/indicators.ts` | EMA, RSI, MACD, Bollinger, ATR, support/resistance |
 | `src/methods.ts` | Methods 1–7, calculated from candles |
-| `src/external.ts` | Methods 8–10: Binance futures, Coin Metrics, Fear & Greed |
+| `src/external.ts` | Methods 8–10: futures positioning, Coin Metrics, Fear & Greed |
 | `src/signals.ts` | Combined score, trade plan, replay over past candles |
-| `src/api.ts` | Binance market data (REST and WebSocket) |
+| `src/bybit.ts`, `src/binance.ts` | Public market data (REST and WebSocket) |
 | `src/scanner.ts` | Multi-coin scan |
 | `src/i18n.ts` | Sinhala and English text |
 

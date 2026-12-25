@@ -1,4 +1,4 @@
-import { fetchCandles, fetchTickers } from './api';
+import type { Exchange } from './exchange';
 import { closedContext, evaluate } from './signals';
 import type { Verdict } from './signals';
 import type { Interval, Ticker } from './types';
@@ -19,10 +19,11 @@ const PARALLEL = 6;
 
 /** Scores the most traded coins. `onProgress` may return false to abandon the scan. */
 export async function scan(
+  exchange: Exchange,
   interval: Interval,
   onProgress: (done: number, total: number) => boolean,
 ): Promise<ScanResult | null> {
-  const tickers = (await fetchTickers()).slice(0, COINS);
+  const tickers = (await exchange.fetchTickers()).slice(0, COINS);
   const queue = [...tickers];
   const rows: ScanRow[] = [];
   let done = 0;
@@ -32,7 +33,7 @@ export async function scan(
   const worker = async () => {
     for (let t = queue.shift(); t && !cancelled; t = queue.shift()) {
       try {
-        const result = evaluate(closedContext(await fetchCandles(t.symbol, interval, 500), interval));
+        const result = evaluate(closedContext(await exchange.fetchCandles(t.symbol, interval, 500), interval));
         if (result) rows.push({ ticker: t, score: result.score, verdict: result.verdict });
       } catch {
         failed++;
