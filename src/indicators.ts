@@ -113,26 +113,35 @@ export interface Levels {
   resistance: number[];
 }
 
-/**
- * Swing highs and lows, merged when they lie within `tolerance` of each other.
- * Returns up to `count` nearest levels on each side of `price`, nearest first.
- */
-export function supportResistance(
-  candles: Candle[],
-  price: number,
-  tolerance: number,
-  span = 5,
-  count = 2,
-): Levels {
-  const pivots: number[] = [];
+export interface Swing {
+  index: number;
+  price: number;
+  type: 'high' | 'low';
+}
+
+/** Highs and lows not exceeded by `span` candles on either side. Known only at `index + span`. */
+export function findSwings(candles: Candle[], span = 5): Swing[] {
+  const out: Swing[] = [];
   for (let i = span; i < candles.length - span; i++) {
-    const near = candles.slice(i - span, i + span + 1);
-    if (near.every((c) => c.high <= candles[i].high)) pivots.push(candles[i].high);
-    if (near.every((c) => c.low >= candles[i].low)) pivots.push(candles[i].low);
+    let high = true;
+    let low = true;
+    for (let j = i - span; j <= i + span; j++) {
+      if (candles[j].high > candles[i].high) high = false;
+      if (candles[j].low < candles[i].low) low = false;
+    }
+    if (high) out.push({ index: i, price: candles[i].high, type: 'high' });
+    if (low) out.push({ index: i, price: candles[i].low, type: 'low' });
   }
-  pivots.sort((a, b) => a - b);
+  return out;
+}
+
+/**
+ * Merges swing prices that lie within `tolerance` of each other. Returns up to
+ * `count` nearest levels on each side of `price`, nearest first.
+ */
+export function supportResistance(swings: Swing[], price: number, tolerance: number, count = 2): Levels {
   const clusters: number[][] = [];
-  for (const p of pivots) {
+  for (const p of swings.map((s) => s.price).sort((a, b) => a - b)) {
     const group = clusters.at(-1);
     if (group && p - group[0] <= tolerance) group.push(p);
     else clusters.push([p]);

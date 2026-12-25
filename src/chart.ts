@@ -4,10 +4,11 @@ import {
 import type { IChartApi, IPriceLine, ISeriesApi, MouseEventParams, UTCTimestamp } from 'lightweight-charts';
 import { formatPrice, priceDecimals } from './format';
 import type { Levels, Series } from './indicators';
-import type { Indicators } from './signals';
+import type { Indicators } from './methods';
+import type { Plan } from './signals';
 import type { Candle, Interval } from './types';
 
-export type Overlay = 'ema' | 'bands' | 'sr';
+export type Overlay = 'ema' | 'bands' | 'sr' | 'plan';
 
 const UP = '#0aac23';
 const DOWN = '#dc3c3d';
@@ -27,6 +28,7 @@ export class PriceChart {
   private data: Candle[] = [];
   private ind: Indicators | null = null;
   private levels: Levels = { support: [], resistance: [] };
+  private plan: Plan | null = null;
   private shown: Set<Overlay>;
   private indexByTime = new Map<number, number>();
   private hovered: number | null = null;
@@ -152,8 +154,9 @@ export class PriceChart {
     this.drawLegend();
   }
 
-  setLevels(levels: Levels) {
+  setLevels(levels: Levels, plan: Plan | null) {
     this.levels = levels;
+    this.plan = plan;
     this.drawLevels();
   }
 
@@ -174,13 +177,20 @@ export class PriceChart {
   private drawLevels() {
     this.priceLines.forEach((l) => this.candles.removePriceLine(l));
     this.priceLines = [];
-    if (!this.shown.has('sr')) return;
-    const add = (price: number, title: string) =>
+    const add = (price: number, title: string, color: string, lineStyle: LineStyle) =>
       this.priceLines.push(this.candles.createPriceLine({
-        price, title, color: '#9c9c9c', lineWidth: 1, lineStyle: LineStyle.LargeDashed, axisLabelVisible: true,
+        price, title, color, lineStyle, lineWidth: 1, axisLabelVisible: true,
       }));
-    this.levels.resistance.forEach((p) => add(p, 'R'));
-    this.levels.support.forEach((p) => add(p, 'S'));
+    if (this.shown.has('sr')) {
+      this.levels.resistance.forEach((p) => add(p, 'R', '#9c9c9c', LineStyle.LargeDashed));
+      this.levels.support.forEach((p) => add(p, 'S', '#9c9c9c', LineStyle.LargeDashed));
+    }
+    if (this.shown.has('plan') && this.plan) {
+      add(this.plan.entry, 'Entry', '#efefef', LineStyle.Solid);
+      add(this.plan.stop, 'SL', DOWN, LineStyle.Solid);
+      add(this.plan.tp1, 'TP1', UP, LineStyle.Solid);
+      add(this.plan.tp2, 'TP2', UP, LineStyle.Solid);
+    }
   }
 
   private drawLegend() {

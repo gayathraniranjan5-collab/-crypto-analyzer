@@ -4,12 +4,15 @@ import { baseOf, fetchCandles, fetchTickers, streamCandles } from './api';
 import { PriceChart } from './chart';
 import type { Overlay } from './chart';
 import { formatPrice, formatSigned, percentChange, priceDecimals } from './format';
-import { lang, setLang, t } from './i18n';
+import { lang, methodLabel, setLang, t } from './i18n';
 import type { Key } from './i18n';
 import { scan } from './scanner';
 import type { ScanResult } from './scanner';
-import { analyze, computeIndicators } from './signals';
-import type { Analysis, Verdict } from './signals';
+import { externalMethods } from './external';
+import { computeIndicators } from './methods';
+import type { Context, MethodResult } from './methods';
+import { closedContext, evaluate, replay } from './signals';
+import type { Analysis, History, Verdict } from './signals';
 import { INTERVALS } from './types';
 import type { Candle, Interval, Ticker } from './types';
 
@@ -27,11 +30,16 @@ function h(tag: string, className = '', ...children: (Node | string)[]): HTMLEle
 const saved = JSON.parse(localStorage.getItem('settings') ?? '{}');
 const state = {
   symbol: (saved.symbol ?? 'BTCUSDT') as string,
-  interval: (INTERVALS.includes(saved.interval) ? saved.interval : '1h') as Interval,
-  overlays: new Set<Overlay>(saved.overlays ?? ['ema', 'sr']),
+  interval: (INTERVALS.includes(saved.interval) ? saved.interval : '4h') as Interval,
+  overlays: new Set<Overlay>(saved.chartLines ?? ['plan']),
   view: 'analysis' as 'analysis' | 'scanner',
   candles: [] as Candle[],
+  context: null as Context | null,
+  history: null as History | null,
+  /** Methods 8-10; null while they load. */
+  external: null as MethodResult[] | null,
   analysis: null as Analysis | null,
+  openMethods: new Set<string>(),
   loading: true,
   failed: false,
   live: false,
@@ -41,7 +49,7 @@ setLang(saved.lang === 'en' ? 'en' : 'si');
 
 function save() {
   localStorage.setItem('settings', JSON.stringify({
-    symbol: state.symbol, interval: state.interval, overlays: [...state.overlays], lang: lang(),
+    symbol: state.symbol, interval: state.interval, chartLines: [...state.overlays], lang: lang(),
   }));
 }
 
@@ -84,6 +92,7 @@ async function load(resetView = true) {
     state.loading = true;
     state.candles = [];
     state.analysis = null;
+    state.external = null;
     state.ticker = null;
   }
   renderAnalysis();
@@ -95,6 +104,7 @@ async function load(resetView = true) {
     refresh(resetView);
     renderAnalysis();
     void loadTicker();
+    void loadExternal(id);
     startStream(id);
   } catch {
     if (id !== loadId) return;
@@ -129,6 +139,7 @@ function onCandle(c: Candle) {
   if (isNew || c.closed) {
     refresh(false);
     renderAnalysis();
+    if (c.closed) void loadExternal(loadId);
   } else {
     chart.updateLast(state.candles, computeIndicators(state.candles));
     renderQuote();
@@ -136,9 +147,28 @@ function onCandle(c: Candle) {
 }
 
 function refresh(resetView: boolean) {
-  state.analysis = analyze(state.candles);
-  chart.setData(state.candles, computeIndicators(state.candles), state.interval, resetView);
-  chart.setLevels(state.analysis?.levels ?? { support: [], resistance: [] });
+  const { candles, interval } = state;
+  chart.setData(candles, computeIndicators(candles), interval, resetView);
+  state.context = closedContext(candles, interval);
+  state.history = replay(state.context);
+  updateAnalysis();
+}
+
+function updateAnalysis() {
+  const result = evaluate(state.context!, state.external ?? []);
+  state.analysis = result && { ...result, history: state.history! };
+  chart.setLevels(result?.levels ?? { support: [], resistance: [] }, result?.plan ?? null);
+}
+
+async function loadExternal(id: number) {
+  const { candles } = state;
+  const last = candles.at(-1)!;
+  const dayAgo = candles.filter((c) => c.time <= last.time - 86_400_000).at(-1) ?? candles[0];
+  const external = await externalMethods(state.symbol, percentChange(dayAgo.close, last.close));
+  if (id !== loadId) return;
+  state.external = external;
+  updateAnalysis();
+  renderAnalysis();
 }
 
 let tickers: Ticker[] = [];
@@ -216,24 +246,50 @@ function renderAnalysis() {
 
   if (a.plan) {
     const { plan } = a;
+    const risk = Math.abs(plan.entry - plan.stop);
     const away = (v: number) => `${p(v)}  (${formatSigned(percentChange(plan.entry, v), 1, '%')})`;
+    const target = (v: number) => `${away(v)}  ${(Math.abs(v - plan.entry) / risk).toFixed(1)}R`;
     cards.push(card(
       `${t('plan')}: ${t(plan.side)}`,
       definition([
         [t('entry'), p(plan.entry)],
         [t('stop'), away(plan.stop)],
-        [t('tp1'), away(plan.tp1)],
-        [t('tp2'), away(plan.tp2)],
+        [t('tp1'), target(plan.tp1)],
+        [t('tp2'), target(plan.tp2)],
       ]),
     ));
+  } else {
+    const watch: [string, string][] = [];
+    if (a.levels.resistance.length) watch.push([t('watchUp'), p(a.levels.resistance[0])]);
+    if (a.levels.support.length) watch.push([t('watchDown'), p(a.levels.support[0])]);
+    if (watch.length) cards.push(card(t('plan'), h('p', 'muted', t('wait')), definition(watch)));
   }
 
-  const reasons = h('ul', 'reasons');
-  for (const r of a.reasons) {
-    const v = r.value?.toFixed(r.key.startsWith('rsi') ? 0 : 1) ?? '';
-    reasons.append(h('li', '', h('span', '', t(r.key, { v })), h('b', r.points > 0 ? 'gain' : 'loss', formatSigned(r.points, 0))));
-  }
-  cards.push(card(t('why'), reasons));
+  const up = a.methods.filter((m) => (m.score ?? 0) > 0).length;
+  const down = a.methods.filter((m) => (m.score ?? 0) < 0).length;
+  const methods = a.methods.map((m) => {
+    const list = h('ul', 'reasons');
+    for (const f of m.findings) {
+      const text = methodLabel(f.key, { v: f.v ?? '', price: f.price === undefined ? '' : p(f.price) });
+      list.append(h('li', '', h('span', '', text), h('b', f.points > 0 ? 'gain' : f.points < 0 ? 'loss' : 'muted', f.points ? formatSigned(f.points, 0) : '')));
+    }
+    const kind = !m.score ? 'muted' : m.score > 0 ? 'gain' : 'loss';
+    const arrow = !m.score ? '' : m.score > 0 ? '▲ ' : '▼ ';
+    const value = m.score === null ? t('noSignal') : arrow + (formatSigned(m.score, 0) || '0');
+    const box = h('details', 'method', h('summary', '', h('span', '', methodLabel(m.id)), h('b', kind, value)), list) as HTMLDetailsElement;
+    box.open = state.openMethods.has(m.id);
+    box.ontoggle = () => {
+      if (box.open) state.openMethods.add(m.id);
+      else state.openMethods.delete(m.id);
+    };
+    return box;
+  });
+  cards.push(card(
+    t('why'),
+    h('p', 'muted', t('agree', { up, down, none: a.methods.length - up - down })),
+    ...methods,
+    ...(state.external ? [] : [h('p', 'muted', t('loadingMethods'))]),
+  ));
 
   const levels: [string, string][] = [
     ...[...a.levels.resistance].reverse().map((v): [string, string] => [t('resistance'), p(v)]),
@@ -401,8 +457,8 @@ function renderControls() {
     renderControls();
     void load();
   });
-  const names: Record<Overlay, string> = { ema: 'EMA', bands: t('bands'), sr: t('sr') };
-  chips($('overlays'), ['ema', 'bands', 'sr'] as const, (o) => state.overlays.has(o), (o) => names[o], (o) => {
+  const names: Record<Overlay, string> = { plan: t('planLines'), ema: 'EMA', bands: t('bands'), sr: t('sr') };
+  chips($('overlays'), ['plan', 'ema', 'bands', 'sr'] as const, (o) => state.overlays.has(o), (o) => names[o], (o) => {
     chart.toggle(o); // Updates state.overlays, which the chart shares.
     save();
     renderControls();

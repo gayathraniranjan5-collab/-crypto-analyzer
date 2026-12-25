@@ -1,5 +1,5 @@
 import { fetchCandles, fetchTickers } from './api';
-import { analyze } from './signals';
+import { closedContext, evaluate } from './signals';
 import type { Verdict } from './signals';
 import type { Interval, Ticker } from './types';
 
@@ -32,7 +32,7 @@ export async function scan(
   const worker = async () => {
     for (let t = queue.shift(); t && !cancelled; t = queue.shift()) {
       try {
-        const result = analyze(await fetchCandles(t.symbol, interval, 500));
+        const result = evaluate(closedContext(await fetchCandles(t.symbol, interval, 500), interval));
         if (result) rows.push({ ticker: t, score: result.score, verdict: result.verdict });
       } catch {
         failed++;
